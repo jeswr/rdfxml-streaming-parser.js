@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import type * as RDF from '@rdfjs/types';
 import type { SaxesTagNS } from '@rubensworks/saxes';
 import { SaxesParser } from '@rubensworks/saxes';
@@ -40,6 +41,14 @@ export class RdfXmlParser extends Transform implements RDF.Sink<EventEmitter, RD
     'aboutEachPrefix',
   ];
 
+  // Set-based variants of the arrays above for faster lookups in hot paths.
+  private static readonly FORBIDDEN_NODE_ELEMENTS_SET: Set<string> = new Set(RdfXmlParser.FORBIDDEN_NODE_ELEMENTS);
+  private static readonly FORBIDDEN_PROPERTY_ELEMENTS_SET: Set<string> =
+    new Set(RdfXmlParser.FORBIDDEN_PROPERTY_ELEMENTS);
+
+  // Upper bound for the size of the named node cache, to bound memory usage on documents with many unique IRIs.
+  private static readonly NAMED_NODE_CACHE_SIZE = 8_192;
+
   private static readonly NCNAME_START_CHAR_CLASS =
     'A-Za-z\\xC0-\\xD6\\xD8-\\xF6\\u{F8}-\\u{2FF}\\u{370}-\\u{37D}' +
     '\\u{37F}-\\u{1FFF}\\u{200C}-\\u{200D}\\u{2070}-\\u{218F}\\u{2C00}-\\u{2FEF}' +
@@ -75,8 +84,31 @@ export class RdfXmlParser extends Transform implements RDF.Sink<EventEmitter, RD
   private readonly activeTagStack: IActiveTag[] = [];
   private readonly nodeIds: Record<string, boolean> = {};
 
+  // Cache of validated named nodes, to avoid repeated IRI validation and term allocation
+  // for recurring IRIs (predicates, classes, datatypes, ...).
+  private readonly namedNodeCache: Map<string, RDF.NamedNode> = new Map();
+
+  // Two-level cache for named nodes created from a namespace URI and a local name,
+  // to avoid repeated string concatenation and long-string hashing for recurring terms.
+  private readonly namespacedNodeCache: Map<string, Map<string, RDF.NamedNode>> = new Map();
+  private namespacedNodeCacheEntries = 0;
+
+  // Frequently used terms, allocated once per parser instance upon the first parsed tag.
+  private cachedRdfType: RDF.NamedNode;
+  private cachedRdfFirst: RDF.NamedNode;
+  private cachedRdfRest: RDF.NamedNode;
+  private cachedRdfNil: RDF.NamedNode;
+  private cachedRdfReifies: RDF.NamedNode;
+  private cachedRdfStatement: RDF.NamedNode;
+  private cachedRdfSubject: RDF.NamedNode;
+  private cachedRdfPredicate: RDF.NamedNode;
+  private cachedRdfObject: RDF.NamedNode;
+  private cachedRdfXmlLiteral: RDF.NamedNode;
+
   public constructor(args?: IRdfXmlParserArgs) {
-    super({ readableObjectMode: true });
+    // `decodeStrings: false` avoids a string -> Buffer -> string round-trip for string chunks,
+    // as the SAX parser consumes strings. Non-utf8-encoded string chunks are decoded in _transform.
+    super({ readableObjectMode: true, decodeStrings: false });
 
     if (args) {
       Object.assign(this, args);
@@ -132,6 +164,13 @@ export class RdfXmlParser extends Transform implements RDF.Sink<EventEmitter, RD
       }
     }
 
+    // Since this stream is constructed with `decodeStrings: false`, string chunks are passed through as-is.
+    // The SAX parser interprets Buffers as utf8, so strings in other encodings must still be decoded manually
+    // to preserve the previous behavior.
+    if (typeof chunk === 'string' && encoding && encoding !== 'utf8' && encoding !== 'utf-8') {
+      chunk = Buffer.from(chunk, encoding);
+    }
+
     try {
       this.saxParser.write(chunk);
     } catch (e) {
@@ -159,6 +198,15 @@ export class RdfXmlParser extends Transform implements RDF.Sink<EventEmitter, RD
    * @return {NamedNode} an IRI.
    */
   public valueToUri(value: string, activeTag: IActiveTag): RDF.NamedNode {
+    // Fast path: `resolve` treats non-empty values that do not start with '?' or '#' and contain a ':'
+    // as absolute, and only removes dot segments from them. Dot segment removal is the identity function
+    // whenever no '/.' occurs in the value (every dot segment in a path is preceded by a '/').
+    // Such values can thus skip IRI resolution entirely.
+    const firstChar = value[0];
+    if (firstChar !== '#' && firstChar !== '?' &&
+      value.includes(':') && !value.includes('/.')) {
+      return this.uriToNamedNode(value);
+    }
     return this.uriToNamedNode(resolve(value, activeTag.baseIRI));
   }
 
@@ -171,12 +219,56 @@ export class RdfXmlParser extends Transform implements RDF.Sink<EventEmitter, RD
    * @return {NamedNode} a named node.
    */
   public uriToNamedNode(uri: string): RDF.NamedNode {
+    // Return the cached named node if this IRI was successfully validated before
+    const cachedNamedNode = this.namedNodeCache.get(uri);
+    if (cachedNamedNode) {
+      return cachedNamedNode;
+    }
+
     // Validate URI
     const uriValidationResult = validateIri(uri, this.iriValidationStrategy);
     if (uriValidationResult instanceof Error) {
       throw this.newParseError(uriValidationResult.message);
     }
-    return this.dataFactory.namedNode(uri);
+    const namedNode = this.dataFactory.namedNode(uri);
+    if (this.namedNodeCache.size >= RdfXmlParser.NAMED_NODE_CACHE_SIZE) {
+      this.namedNodeCache.clear();
+    }
+    this.namedNodeCache.set(uri, namedNode);
+    return namedNode;
+  }
+
+  /**
+   * Convert the given namespace URI and local name to a named node, equivalent to
+   * `uriToNamedNode(nsUri + local)`.
+   *
+   * This throws an error if the URI is invalid.
+   *
+   * @param {string} nsUri A namespace URI.
+   * @param {string} local A local name.
+   * @return {NamedNode} a named node.
+   */
+  protected namespacedToNamedNode(nsUri: string, local: string): RDF.NamedNode {
+    let inner = this.namespacedNodeCache.get(nsUri);
+    if (inner) {
+      const cachedNamedNode = inner.get(local);
+      if (cachedNamedNode) {
+        return cachedNamedNode;
+      }
+    } else {
+      inner = new Map();
+      this.namespacedNodeCache.set(nsUri, inner);
+    }
+    const namedNode = this.uriToNamedNode(nsUri + local);
+    if (this.namespacedNodeCacheEntries >= RdfXmlParser.NAMED_NODE_CACHE_SIZE) {
+      this.namespacedNodeCache.clear();
+      this.namespacedNodeCacheEntries = 0;
+      inner = new Map<string, RDF.NamedNode>();
+      this.namespacedNodeCache.set(nsUri, inner);
+    }
+    inner.set(local, namedNode);
+    this.namespacedNodeCacheEntries++;
+    return namedNode;
   }
 
   /**
@@ -201,9 +293,14 @@ export class RdfXmlParser extends Transform implements RDF.Sink<EventEmitter, RD
       return this.dataFactory.literal(value, activeTag.datatype);
     }
     if (activeTag.language) {
+      const direction = activeTag.rdfVersion ? activeTag.direction : undefined;
+      if (!direction) {
+        // Avoid allocating a directional language object when there is no direction
+        return this.dataFactory.literal(value, activeTag.language);
+      }
       return this.dataFactory.literal(value, {
         language: activeTag.language,
-        direction: activeTag.rdfVersion ? activeTag.direction : undefined,
+        direction,
       });
     }
     return this.dataFactory.literal(value);
@@ -227,10 +324,32 @@ export class RdfXmlParser extends Transform implements RDF.Sink<EventEmitter, RD
   }
 
   /**
+   * Allocate the frequently used terms once per parser instance.
+   * This is done lazily instead of in the constructor,
+   * so that constructing a parser with a non-functional data factory remains possible.
+   */
+  protected initializeCachedTerms(): void {
+    this.cachedRdfType = this.dataFactory.namedNode(`${RdfXmlParser.RDF}type`);
+    this.cachedRdfFirst = this.dataFactory.namedNode(`${RdfXmlParser.RDF}first`);
+    this.cachedRdfRest = this.dataFactory.namedNode(`${RdfXmlParser.RDF}rest`);
+    this.cachedRdfNil = this.dataFactory.namedNode(`${RdfXmlParser.RDF}nil`);
+    this.cachedRdfReifies = this.dataFactory.namedNode(`${RdfXmlParser.RDF}reifies`);
+    this.cachedRdfStatement = this.dataFactory.namedNode(`${RdfXmlParser.RDF}Statement`);
+    this.cachedRdfSubject = this.dataFactory.namedNode(`${RdfXmlParser.RDF}subject`);
+    this.cachedRdfPredicate = this.dataFactory.namedNode(`${RdfXmlParser.RDF}predicate`);
+    this.cachedRdfObject = this.dataFactory.namedNode(`${RdfXmlParser.RDF}object`);
+    this.cachedRdfXmlLiteral = this.dataFactory.namedNode(`${RdfXmlParser.RDF}XMLLiteral`);
+  }
+
+  /**
    * Handle the given tag.
    * @param {SaxesTagNS} tag A SAX tag.
    */
   protected onTag(tag: SaxesTagNS): void {
+    if (!this.cachedRdfType) {
+      this.initializeCachedTerms();
+    }
+
     // Get parent tag
     const parentTag: IActiveTag = this.activeTagStack.length > 0 ?
       this.activeTagStack.at(-1) :
@@ -257,7 +376,8 @@ export class RdfXmlParser extends Transform implements RDF.Sink<EventEmitter, RD
       parentTag.childrenStringTags.push(tagString);
 
       // Inherit the array, so that deeper tags are appended to this same array
-      const stringActiveTag: IActiveTag = { childrenStringTags: parentTag.childrenStringTags };
+      const stringActiveTag: IActiveTag = createActiveTag();
+      stringActiveTag.childrenStringTags = parentTag.childrenStringTags;
       stringActiveTag.childrenStringEmitClosingTag = `</${tagName}>`;
       this.activeTagStack.push(stringActiveTag);
 
@@ -265,7 +385,7 @@ export class RdfXmlParser extends Transform implements RDF.Sink<EventEmitter, RD
       return;
     }
 
-    const activeTag: IActiveTag = {};
+    const activeTag: IActiveTag = createActiveTag();
     if (parentTag) {
       // Inherit properties from parent
       activeTag.language = parentTag.language;
@@ -285,17 +405,14 @@ export class RdfXmlParser extends Transform implements RDF.Sink<EventEmitter, RD
       this.onTagProperty(tag, activeTag, parentTag);
     }
 
-    for (const attributeKey in tag.attributes) {
-      const attribute = tag.attributes[attributeKey];
-      if (attribute.prefix === 'xmlns') {
-        if (!activeTag.namespaces) {
-          activeTag.namespaces = [];
-        }
-        activeTag.namespaces.push({ key: `${attribute.prefix}:${attribute.local}`, value: attribute.value });
-      }
-    }
+    // Namespaces declared on this tag are collected into activeTag.namespaces
+    // by onTagResource/onTagProperty while iterating over the attributes.
     if (parentTag && parentTag.namespaces) {
-      activeTag.namespaces = [ ...activeTag.namespaces || [], ...parentTag.namespaces ];
+      // If this tag declares no namespaces of its own, the parent array can be shared as-is,
+      // since namespace arrays are never mutated after this point.
+      activeTag.namespaces = activeTag.namespaces ?
+          [ ...activeTag.namespaces, ...parentTag.namespaces ] :
+        parentTag.namespaces;
     }
   }
 
@@ -312,7 +429,7 @@ export class RdfXmlParser extends Transform implements RDF.Sink<EventEmitter, RD
     let typedNode = true;
     if (tag.uri === RdfXmlParser.RDF) {
       // Check forbidden property element names
-      if (!rootTag && RdfXmlParser.FORBIDDEN_NODE_ELEMENTS.includes(tag.local)) {
+      if (!rootTag && RdfXmlParser.FORBIDDEN_NODE_ELEMENTS_SET.has(tag.local)) {
         throw this.newParseError(`Illegal node element name: ${tag.local}`);
       }
 
@@ -326,8 +443,9 @@ export class RdfXmlParser extends Transform implements RDF.Sink<EventEmitter, RD
       }
     }
 
-    const predicates: RDF.NamedNode[] = [];
-    const objects: string[] = [];
+    // Lazily allocated when the first property attribute is found
+    let predicates: RDF.NamedNode[];
+    let objects: string[];
 
     // Collect all attributes as triples
     // Assign subject value only after all attributes have been processed, because baseIRI may change the final val
@@ -337,6 +455,14 @@ export class RdfXmlParser extends Transform implements RDF.Sink<EventEmitter, RD
     let explicitType: string = null;
     for (const attributeKey in tag.attributes) {
       const attribute = tag.attributes[attributeKey];
+      if (attribute.prefix === 'xmlns') {
+        // Collect namespace declarations, they may be needed for XML literal serialization
+        if (!activeTag.namespaces) {
+          activeTag.namespaces = [];
+        }
+        activeTag.namespaces.push({ key: attribute.name, value: attribute.value });
+        continue;
+      }
       if (attribute.uri === RdfXmlParser.RDF && attribute.local === 'version') {
         this.setVersion(activeTag, attribute.value);
         continue;
@@ -396,10 +522,14 @@ while ${attribute.value} and ${activeSubjectValue} where found.`);
 
       // Interpret attributes at this point as properties on this node,
       // but we ignore attributes that have no prefix or known expanded URI
-      if (attribute.prefix !== 'xml' && attribute.prefix !== 'xmlns' &&
+      if (attribute.prefix !== 'xml' &&
           (attribute.prefix !== '' || attribute.local !== 'xmlns') &&
         attribute.uri) {
-        predicates.push(this.uriToNamedNode(attribute.uri + attribute.local));
+        if (!predicates) {
+          predicates = [];
+          objects = [];
+        }
+        predicates.push(this.namespacedToNamedNode(attribute.uri, attribute.local));
         objects.push(attribute.value);
       }
     }
@@ -421,10 +551,10 @@ while ${attribute.value} and ${activeSubjectValue} where found.`);
 
     // Emit the type if we're at a typed node
     if (typedNode) {
-      const type: RDF.NamedNode = this.uriToNamedNode(tag.uri + tag.local);
+      const type: RDF.NamedNode = this.namespacedToNamedNode(tag.uri, tag.local);
       this.emitTriple(
         activeTag.subject,
-        this.dataFactory.namedNode(`${RdfXmlParser.RDF}type`),
+        this.cachedRdfType,
         type,
         parentTag ? parentTag.reifiedStatementId : null,
         activeTag.childrenTripleTerms,
@@ -438,7 +568,7 @@ while ${attribute.value} and ${activeSubjectValue} where found.`);
         if (parentTag.childrenCollectionSubject) {
           // RDF:List-based properties
           const linkTerm: RDF.BlankNode = this.dataFactory.blankNode();
-          const restTerm = this.dataFactory.namedNode(`${RdfXmlParser.RDF}rest`);
+          const restTerm = this.cachedRdfRest;
 
           // Emit <x> <p> <current-chain> OR <previous-chain> <rdf:rest> <current-chain>
           const isRestTerm = parentTag.childrenCollectionPredicate.equals(restTerm);
@@ -454,7 +584,7 @@ while ${attribute.value} and ${activeSubjectValue} where found.`);
           // Emit <current-chain> <rdf:first> value
           this.emitTriple(
             linkTerm,
-            this.dataFactory.namedNode(`${RdfXmlParser.RDF}first`),
+            this.cachedRdfFirst,
             activeTag.subject,
             null,
             activeTag.childrenTripleTerms,
@@ -479,40 +609,44 @@ while ${attribute.value} and ${activeSubjectValue} where found.`);
           }
 
           // Emit pending properties on the parent tag that had no defined subject yet.
-          for (let i = 0; i < parentTag.predicateSubPredicates.length; i++) {
-            this.emitTriple(
-              activeTag.subject,
-              parentTag.predicateSubPredicates[i],
-              parentTag.predicateSubObjects[i],
-              null,
-              parentTag.childrenTripleTerms,
-              parentTag.reifier,
-            );
-          }
+          if (parentTag.predicateSubPredicates) {
+            for (let i = 0; i < parentTag.predicateSubPredicates.length; i++) {
+              this.emitTriple(
+                activeTag.subject,
+                parentTag.predicateSubPredicates[i],
+                parentTag.predicateSubObjects[i],
+                null,
+                parentTag.childrenTripleTerms,
+                parentTag.reifier,
+              );
+            }
 
-          // Cleanup so we don't emit them again when the parent tag is closed
-          parentTag.predicateSubPredicates = [];
-          parentTag.predicateSubObjects = [];
+            // Cleanup so we don't emit them again when the parent tag is closed
+            parentTag.predicateSubPredicates = undefined;
+            parentTag.predicateSubObjects = undefined;
+          }
         }
       }
 
       // Emit all collected triples
-      for (const [ i, predicate ] of predicates.entries()) {
-        const object: RDF.Term = this.createLiteral(objects[i], activeTag);
-        this.emitTriple(
-          activeTag.subject,
-          predicate,
-          object,
-          parentTag.reifiedStatementId,
-          parentTag.childrenTripleTerms,
-          parentTag.reifier,
-        );
+      if (predicates) {
+        for (const [ i, predicate ] of predicates.entries()) {
+          const object: RDF.Term = this.createLiteral(objects[i], activeTag);
+          this.emitTriple(
+            activeTag.subject,
+            predicate,
+            object,
+            parentTag.reifiedStatementId,
+            parentTag.childrenTripleTerms,
+            parentTag.reifier,
+          );
+        }
       }
       // Emit the rdf:type as named node instead of literal
       if (explicitType) {
         this.emitTriple(
           activeTag.subject,
-          this.dataFactory.namedNode(`${RdfXmlParser.RDF}type`),
+          this.cachedRdfType,
           this.uriToNamedNode(explicitType),
           null,
           activeTag.childrenTripleTerms,
@@ -537,19 +671,17 @@ while ${attribute.value} and ${activeSubjectValue} where found.`);
       if (!parentTag.listItemCounter) {
         parentTag.listItemCounter = 1;
       }
-      activeTag.predicate = this.uriToNamedNode(`${tag.uri}_${parentTag.listItemCounter++}`);
+      activeTag.predicate = this.namespacedToNamedNode(tag.uri, `_${parentTag.listItemCounter++}`);
     } else {
-      activeTag.predicate = this.uriToNamedNode(tag.uri + tag.local);
+      activeTag.predicate = this.namespacedToNamedNode(tag.uri, tag.local);
     }
 
     // Check forbidden property element names
     if (tag.uri === RdfXmlParser.RDF &&
-      RdfXmlParser.FORBIDDEN_PROPERTY_ELEMENTS.includes(tag.local)) {
+      RdfXmlParser.FORBIDDEN_PROPERTY_ELEMENTS_SET.has(tag.local)) {
       throw this.newParseError(`Illegal property element name: ${tag.local}`);
     }
 
-    activeTag.predicateSubPredicates = [];
-    activeTag.predicateSubObjects = [];
     let parseType = false;
     let attributedProperty = false;
 
@@ -557,10 +689,19 @@ while ${attribute.value} and ${activeSubjectValue} where found.`);
     // Assign subject value only after all attributes have been processed, because baseIRI may change the final val
     let activeSubSubjectValue: string = null;
     let subSubjectValueBlank = true;
-    const predicates: RDF.NamedNode[] = [];
-    const objects: (RDF.NamedNode | RDF.BlankNode | RDF.Literal)[] = [];
+    // Lazily allocated when the first property attribute is found
+    let predicates: RDF.NamedNode[];
+    let objects: (RDF.NamedNode | RDF.BlankNode | RDF.Literal)[];
     for (const propertyAttributeKey in tag.attributes) {
       const propertyAttribute = tag.attributes[propertyAttributeKey];
+      if (propertyAttribute.prefix === 'xmlns') {
+        // Collect namespace declarations, they may be needed for XML literal serialization
+        if (!activeTag.namespaces) {
+          activeTag.namespaces = [];
+        }
+        activeTag.namespaces.push({ key: propertyAttribute.name, value: propertyAttribute.value });
+        continue;
+      }
       if (propertyAttribute.uri === RdfXmlParser.RDF && propertyAttribute.local === 'version') {
         this.setVersion(activeTag, propertyAttribute.value);
         continue;
@@ -689,7 +830,7 @@ while ${attribute.value} and ${activeSubjectValue} where found.`);
 
       // Interpret attributes at this point as properties via implicit blank nodes on the property,
       // but we ignore attributes that have no prefix or known expanded URI
-      if (propertyAttribute.prefix !== 'xml' && propertyAttribute.prefix !== 'xmlns' &&
+      if (propertyAttribute.prefix !== 'xml' &&
           (propertyAttribute.prefix !== '' || propertyAttribute.local !== 'xmlns') &&
         propertyAttribute.uri) {
         if (parseType || activeTag.datatype) {
@@ -698,7 +839,11 @@ while ${attribute.value} and ${activeSubjectValue} where found.`);
         }
         activeTag.hadChildren = true;
         attributedProperty = true;
-        predicates.push(this.uriToNamedNode(propertyAttribute.uri + propertyAttribute.local));
+        if (!predicates) {
+          predicates = [];
+          objects = [];
+        }
+        predicates.push(this.namespacedToNamedNode(propertyAttribute.uri, propertyAttribute.local));
         objects.push(this.createLiteral(propertyAttribute.value, activeTag));
       }
     }
@@ -719,15 +864,17 @@ while ${attribute.value} and ${activeSubjectValue} where found.`);
       );
 
       // Emit our buffered triples
-      for (const [ i, predicate ] of predicates.entries()) {
-        this.emitTriple(
-          activeTag.subject,
-          predicate,
-          objects[i],
-          null,
-          activeTag.childrenTripleTerms,
-          activeTag.reifier,
-        );
+      if (predicates) {
+        for (const [ i, predicate ] of predicates.entries()) {
+          this.emitTriple(
+            activeTag.subject,
+            predicate,
+            objects[i],
+            null,
+            activeTag.childrenTripleTerms,
+            activeTag.reifier,
+          );
+        }
       }
       activeTag.predicateEmitted = true;
     } else if (subSubjectValueBlank) {
@@ -765,32 +912,32 @@ while ${attribute.value} and ${activeSubjectValue} where found.`);
       this.push(quad);
     }
     if (reifier) {
-      this.push(this.dataFactory.quad(reifier, this.dataFactory.namedNode(`${RdfXmlParser.RDF}reifies`), quad));
+      this.push(this.dataFactory.quad(reifier, this.cachedRdfReifies, quad));
     }
 
     // Reify triple
     if (statementId) {
       this.push(this.dataFactory.quad(
         statementId,
-        this.dataFactory.namedNode(`${RdfXmlParser.RDF}type`),
-        this.dataFactory.namedNode(`${RdfXmlParser.RDF}Statement`),
+        this.cachedRdfType,
+        this.cachedRdfStatement,
         this.defaultGraph,
       ));
       this.push(this.dataFactory.quad(
         statementId,
-        this.dataFactory.namedNode(`${RdfXmlParser.RDF}subject`),
+        this.cachedRdfSubject,
         subject,
         this.defaultGraph,
       ));
       this.push(this.dataFactory.quad(
         statementId,
-        this.dataFactory.namedNode(`${RdfXmlParser.RDF}predicate`),
+        this.cachedRdfPredicate,
         predicate,
         this.defaultGraph,
       ));
       this.push(this.dataFactory.quad(
         statementId,
-        this.dataFactory.namedNode(`${RdfXmlParser.RDF}object`),
+        this.cachedRdfObject,
         object,
         this.defaultGraph,
       ));
@@ -847,7 +994,7 @@ while ${attribute.value} and ${activeSubjectValue} where found.`);
 
     // Set the literal value if we were collecting XML tags to string
     if (poppedTag.childrenTagsToString) {
-      poppedTag.datatype = this.dataFactory.namedNode(`${RdfXmlParser.RDF}XMLLiteral`);
+      poppedTag.datatype = this.cachedRdfXmlLiteral;
       poppedTag.text = poppedTag.childrenStringTags.join('');
       // Force a literal triple to be emitted hereafter
       poppedTag.hadChildren = false;
@@ -877,7 +1024,7 @@ while ${attribute.value} and ${activeSubjectValue} where found.`);
       this.emitTriple(
         poppedTag.childrenCollectionSubject,
         poppedTag.childrenCollectionPredicate,
-        this.dataFactory.namedNode(`${RdfXmlParser.RDF}nil`),
+        this.cachedRdfNil,
         null,
         poppedTag.childrenTripleTerms,
       );
@@ -903,14 +1050,16 @@ while ${attribute.value} and ${activeSubjectValue} where found.`);
           poppedTag.childrenTripleTerms,
           poppedTag.reifier,
         );
-        for (let i = 0; i < poppedTag.predicateSubPredicates.length; i++) {
-          this.emitTriple(
-            subject,
-            poppedTag.predicateSubPredicates[i],
-            poppedTag.predicateSubObjects[i],
-            null,
-            poppedTag.childrenTripleTerms,
-          );
+        if (poppedTag.predicateSubPredicates) {
+          for (let i = 0; i < poppedTag.predicateSubPredicates.length; i++) {
+            this.emitTriple(
+              subject,
+              poppedTag.predicateSubPredicates[i],
+              poppedTag.predicateSubObjects[i],
+              null,
+              poppedTag.childrenTripleTerms,
+            );
+          }
         }
       }
     }
@@ -934,7 +1083,8 @@ while ${attribute.value} and ${activeSubjectValue} where found.`);
       }
       activeTag.direction = value;
     } else {
-      delete activeTag.direction;
+      // Assign instead of delete, to avoid changing the object shape
+      activeTag.direction = undefined;
     }
   }
 
@@ -1021,4 +1171,40 @@ export interface IActiveTag {
 export enum ParseType {
   RESOURCE,
   PROPERTY,
+}
+
+/**
+ * Create a new active tag with all fields initialized.
+ *
+ * Initializing every field up-front gives all active tags the same object shape,
+ * which keeps property accesses on them monomorphic in the parser's hot paths.
+ */
+function createActiveTag(): IActiveTag {
+  return {
+    subject: undefined,
+    predicate: undefined,
+    predicateEmitted: undefined,
+    predicateSubPredicates: undefined,
+    predicateSubObjects: undefined,
+    hadChildren: undefined,
+    text: undefined,
+    language: undefined,
+    direction: undefined,
+    datatype: undefined,
+    nodeId: undefined,
+    childrenParseType: undefined,
+    baseIRI: undefined,
+    listItemCounter: undefined,
+    reifiedStatementId: undefined,
+    childrenTagsToString: undefined,
+    childrenStringTags: undefined,
+    childrenStringEmitClosingTag: undefined,
+    childrenCollectionSubject: undefined,
+    childrenCollectionPredicate: undefined,
+    childrenTagsToTripleTerms: undefined,
+    childrenTripleTerms: undefined,
+    reifier: undefined,
+    rdfVersion: undefined,
+    namespaces: undefined,
+  };
 }
