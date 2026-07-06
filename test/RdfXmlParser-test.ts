@@ -1,5 +1,6 @@
 import 'jest-rdf';
-import { PassThrough } from 'node:stream';
+import { EventEmitter } from 'node:events';
+import { PassThrough, Readable } from 'node:stream';
 import type * as RDF from '@rdfjs/types';
 import { SaxesParser } from '@rubensworks/saxes';
 import { arrayifyStream } from 'arrayify-stream';
@@ -3108,6 +3109,54 @@ abc`)).rejects.toBeTruthy();
       const stream = new PassThrough();
       stream._read = () => stream.emit('error', new Error('my error'));
       await expect(arrayifyStream(parser.import(stream))).rejects.toThrow(new Error('my error'));
+    });
+
+    it('should parse data from a plain event emitter', async() => {
+      const emitter = new EventEmitter();
+      const result = arrayifyStream(parser.import(emitter));
+      emitter.emit('data', `<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="http://example.org/resource/"
+                   rdf:type="http://example.org/class/"/>
+</rdf:RDF>`);
+      emitter.emit('end');
+      await expect(result).resolves.toBeRdfIsomorphic([
+        quad('http://example.org/resource/', 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', 'http://example.org/class/'),
+      ]);
+    });
+
+    it('should forward error events from a plain event emitter', async() => {
+      const emitter = new EventEmitter();
+      const result = arrayifyStream(parser.import(emitter));
+      emitter.emit('error', new Error('my error'));
+      await expect(result).rejects.toThrow(new Error('my error'));
+    });
+
+    it('should maintain backpressure on the input stream', async() => {
+      const total = 1_000;
+      let pushed = 0;
+      const source = new Readable({
+        highWaterMark: 1,
+        read() {
+          pushed++;
+          if (pushed === 1) {
+            this.push('<?xml version="1.0"?><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">');
+          } else if (pushed < total) {
+            this.push(`<rdf:Description rdf:about="http://example.org/r${pushed}" ` +
+              `rdf:type="http://example.org/class/"/>`);
+          } else if (pushed === total) {
+            this.push('</rdf:RDF>');
+          } else {
+            this.push(null);
+          }
+        },
+      });
+      const output = parser.import(source);
+      // Give the pipeline time to fill its buffers while no consumer is attached
+      await new Promise(resolve => setTimeout(resolve, 50));
+      // Without backpressure, the source would have been drained completely by now
+      expect(pushed).toBeLessThan(total);
+      await expect(arrayifyStream(output)).resolves.toHaveLength(total - 2);
     });
   });
 });
