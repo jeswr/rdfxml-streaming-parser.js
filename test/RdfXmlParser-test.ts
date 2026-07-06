@@ -3105,6 +3105,38 @@ abc`)).rejects.toBeTruthy();
       ]);
     });
 
+    it('should parse a stream with a baseIRI passed via import options', async() => {
+      const stream = streamifyString(`<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+                   rdf:type="http://example.org/class/"/>
+</rdf:RDF>`);
+      await expect(arrayifyStream(parser.import(stream, { baseIRI: 'http://example.org/resource/' })))
+        .resolves.toBeRdfIsomorphic([
+          quad('http://example.org/resource/', 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', 'http://example.org/class/'),
+        ]);
+    });
+
+    it('should not apply import options to the parser itself', async() => {
+      const otherParser = new RdfXmlParser({ baseIRI: 'http://constructor.example.org/' });
+      const stream1 = streamifyString(`<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" rdf:type="http://example.org/class/"/>
+</rdf:RDF>`);
+      await expect(arrayifyStream(otherParser.import(stream1, { baseIRI: 'http://import.example.org/' })))
+        .resolves.toBeRdfIsomorphic([
+          quad('http://import.example.org/', 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', 'http://example.org/class/'),
+        ]);
+      const stream2 = streamifyString(`<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" rdf:type="http://example.org/class/"/>
+</rdf:RDF>`);
+      await expect(arrayifyStream(otherParser.import(stream2)))
+        .resolves.toBeRdfIsomorphic([
+          quad('http://constructor.example.org/', 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', 'http://example.org/class/'),
+        ]);
+    });
+
     it('should forward error events', async() => {
       const stream = new PassThrough();
       stream._read = () => stream.emit('error', new Error('my error'));

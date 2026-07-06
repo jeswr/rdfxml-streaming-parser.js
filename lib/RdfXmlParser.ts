@@ -108,10 +108,12 @@ export class RdfXmlParser extends Transform implements RDF.Sink<EventEmitter, RD
   /**
    * Parses the given text stream into a quad stream.
    * @param {NodeJS.EventEmitter} stream A text stream.
+   * @param {IRdfXmlParserArgs} options Optional options that override the options of this parser
+   *                                    for the given stream, such as the baseIRI of the document.
    * @return {RDF.Stream} A quad stream.
    */
-  public import(stream: EventEmitter): RDF.Stream {
-    const parsed = new RdfXmlParser(this.options);
+  public import(stream: EventEmitter, options?: IRdfXmlParserArgs): RDF.Stream {
+    const parsed = new RdfXmlParser({ ...this.options, ...options });
     stream.on('error', error => parsed.emit('error', error));
     if ('pipe' in stream) {
       // Readable streams are piped, so that backpressure is maintained
