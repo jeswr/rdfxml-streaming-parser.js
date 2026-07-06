@@ -101,12 +101,29 @@ myParser.import(myTextStream)
   .on('end', () => console.log('All triples were parsed!'));
 ```
 
+### Parsing documents that contain relative IRIs
+
+Since the parser only receives a stream of text,
+it has no way of knowing the IRI the document was retrieved from.
+This means that documents that make use of relative IRIs
+(for example via `rdf:about=""`, `rdf:about="#me"` or `xml:base=""`,
+such as the [W3C Bookmark vocabulary](http://www.w3.org/2002/01/bookmark#))
+can only be parsed when the document IRI is provided
+via the `baseIRI` option in the constructor,
+otherwise an error such as `Found invalid baseIRI '' for value ''` will be emitted.
+
+```javascript
+const myParser = new RdfXmlParser({ baseIRI: 'http://example.org/myfile.rdf' });
+```
+
+Documents that only contain absolute IRIs can be parsed without setting a `baseIRI`.
+
 ## Configuration
 
 Optionally, the following parameters can be set in the `RdfXmlParser` constructor:
 
 * `dataFactory`: A custom [RDFJS DataFactory](http://rdf.js.org/#datafactory-interface) to construct terms and triples. _(Default: `require('@rdfjs/data-model')`)_
-* `baseIRI`: An initial default base IRI. _(Default: `''`)_
+* `baseIRI`: An initial default base IRI, typically the IRI the document was retrieved from. Relative IRIs inside the document are resolved against this value, so parsing documents that contain relative IRIs (such as `rdf:about=""` or `xml:base=""`) will produce an error if it is not set. _(Default: `''`)_
 * `defaultGraph`: The default graph for constructing [quads](http://rdf.js.org/#dom-datafactory-quad). _(Default: `defaultGraph()`)_
 * `strict`: If the internal SAX parser should parse XML in strict mode, and error if it is invalid. _(Default: `false`)_
 * `trackPosition`: If the internal position (line, column) should be tracked an emitted in error messages. _(Default: `false`)_
