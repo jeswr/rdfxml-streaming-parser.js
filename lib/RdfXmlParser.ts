@@ -826,7 +826,10 @@ while ${attribute.value} and ${activeSubjectValue} where found.`);
       if (activeTag.childrenStringTags) {
         activeTag.childrenStringTags.push(text);
       } else if (activeTag.predicate) {
-        activeTag.text = text;
+        // The character data of an element can be spread over multiple text and cdata events,
+        // for example when text is mixed with CDATA sections or interrupted by comments,
+        // so all events must be concatenated.
+        activeTag.text = activeTag.text ? activeTag.text + text : text;
       }
     }
   }
