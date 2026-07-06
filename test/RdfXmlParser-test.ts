@@ -131,7 +131,9 @@ abc`)).rejects.toBeTruthy();
 
       it('throw an error on a relative URI when no baseIRI is given', () => {
         expect(() => parser.valueToUri('abc', {}))
-          .toThrow(new Error('Found invalid relative IRI \'abc\' for a missing baseIRI'));
+          .toThrow(new Error('Found invalid relative IRI \'abc\' for a missing baseIRI. ' +
+            'This typically happens when a document contains relative IRIs; these can only be resolved when the ' +
+            'document IRI is known, which can be passed via the \'baseIRI\' option to the RdfXmlParser constructor.'));
       });
 
       it('create error on a URI with an invalid scheme', () => {
@@ -244,9 +246,42 @@ abc`)).rejects.toBeTruthy();
             'while http://www.w3.org/TR/rdf-syntax-grammar and abc where found.'),
         );
       });
+
+      it('on relative IRIs when no baseIRI is given', async() => {
+        await expect(parse(parser, `<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="relative" />
+</rdf:RDF>`)).rejects.toEqual(
+          new Error('Line 3 column 43: Found invalid relative IRI \'relative\' for a missing baseIRI. ' +
+            'This typically happens when a document contains relative IRIs; these can only be resolved when the ' +
+            'document IRI is known, which can be passed via the \'baseIRI\' option to the RdfXmlParser constructor.'),
+        );
+      });
     });
 
     describe('should error', () => {
+      it('on relative IRIs when no baseIRI is given', async() => {
+        await expect(parse(parser, `<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="relative" />
+</rdf:RDF>`)).rejects.toEqual(
+          new Error('Found invalid relative IRI \'relative\' for a missing baseIRI. ' +
+            'This typically happens when a document contains relative IRIs; these can only be resolved when the ' +
+            'document IRI is known, which can be passed via the \'baseIRI\' option to the RdfXmlParser constructor.'),
+        );
+      });
+
+      it('on an empty xml:base when no baseIRI is given', async() => {
+        await expect(parse(parser, `<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xml:base="">
+  <rdf:Description rdf:about="" />
+</rdf:RDF>`)).rejects.toEqual(
+          new Error('Found invalid baseIRI \'\' for value \'\'. ' +
+            'This typically happens when a document contains relative IRIs; these can only be resolved when the ' +
+            'document IRI is known, which can be passed via the \'baseIRI\' option to the RdfXmlParser constructor.'),
+        );
+      });
+
       // 2.10
       it('on node elements with both rdf:about and rdf:nodeID', async() => {
         await expect(parse(parser, `<?xml version="1.0"?>
