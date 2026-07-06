@@ -1063,6 +1063,58 @@ abc`)).rejects.toBeTruthy();
           ]);
       });
 
+      it('property elements declaring their own default namespace next to rdf:datatype', async() => {
+        // Regression test for https://github.com/rdfjs/rdfxml-streaming-parser.js/issues/40
+        await expect(parse(parser, `<?xml version="1.0" encoding="UTF-8"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="http://eurovoc.europa.eu/1">
+    <endDate xmlns="http://publications.europa.eu/ontology/euvoc#" rdf:datatype="http://www.w3.org/2001/XMLSchema#date">1995-10-01</endDate>
+  </rdf:Description>
+</rdf:RDF>`)).resolves
+          .toBeRdfIsomorphic([
+            quad('http://eurovoc.europa.eu/1', 'http://publications.europa.eu/ontology/euvoc#endDate', '"1995-10-01"^^http://www.w3.org/2001/XMLSchema#date'),
+          ]);
+      });
+
+      it('IRIs and literals longer than the old sax buffer limit', async() => {
+        // Regression test for https://github.com/rdfjs/rdfxml-streaming-parser.js/issues/43
+        const longIri = `http://example.org/${'a'.repeat(70_000)}`;
+        const longLiteral = 'b'.repeat(70_000);
+        await expect(parse(parser, `<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ex="http://example.org/">
+  <rdf:Description rdf:about="http://example.org/resource/">
+    <ex:prop1 rdf:resource="${longIri}"/>
+    <ex:prop2>${longLiteral}</ex:prop2>
+  </rdf:Description>
+</rdf:RDF>`)).resolves
+          .toBeRdfIsomorphic([
+            quad('http://example.org/resource/', 'http://example.org/prop1', longIri),
+            quad('http://example.org/resource/', 'http://example.org/prop2', `"${longLiteral}"`),
+          ]);
+      });
+
+      it('IRIs and literals spanning many small chunks', async() => {
+        // Regression test for https://github.com/rdfjs/rdfxml-streaming-parser.js/issues/43
+        const longIri = `http://example.org/${'a'.repeat(70_000)}`;
+        const longLiteral = 'b'.repeat(70_000);
+        const document = `<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ex="http://example.org/">
+  <rdf:Description rdf:about="http://example.org/resource/">
+    <ex:prop1 rdf:resource="${longIri}"/>
+    <ex:prop2>${longLiteral}</ex:prop2>
+  </rdf:Description>
+</rdf:RDF>`;
+        const chunks: string[] = [];
+        for (let i = 0; i < document.length; i += 1_024) {
+          chunks.push(document.slice(i, i + 1_024));
+        }
+        await expect(arrayifyStream(streamifyArray(chunks).pipe(parser))).resolves
+          .toBeRdfIsomorphic([
+            quad('http://example.org/resource/', 'http://example.org/prop1', longIri),
+            quad('http://example.org/resource/', 'http://example.org/prop2', `"${longLiteral}"`),
+          ]);
+      });
+
       it('cdata support', async() => {
         await expect(parse(parser, `<?xml version="1.0"?>
 <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:dct="http://purl.org/dc/terms/" >
