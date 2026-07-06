@@ -292,6 +292,10 @@ export class RdfXmlParser extends Transform implements RDF.Sink<EventEmitter, RD
           activeTag.namespaces = [];
         }
         activeTag.namespaces.push({ key: `${attribute.prefix}:${attribute.local}`, value: attribute.value });
+        this.emit('prefix', attribute.local, this.dataFactory.namedNode(attribute.value));
+      } else if (attribute.prefix === '' && attribute.local === 'xmlns') {
+        // The default namespace is emitted with the empty string as prefix
+        this.emit('prefix', '', this.dataFactory.namedNode(attribute.value));
       }
     }
     if (parentTag && parentTag.namespaces) {

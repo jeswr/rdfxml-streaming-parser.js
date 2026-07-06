@@ -1063,6 +1063,48 @@ abc`)).rejects.toBeTruthy();
           ]);
       });
 
+      it('and emit prefix events for namespaces on the root tag', async() => {
+        const cb = jest.fn();
+        parser.on('prefix', cb);
+        await parse(parser, `<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+            xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <rdf:Description rdf:about="http://example.com">
+  </rdf:Description>
+</rdf:RDF>`);
+        expect(cb).toHaveBeenCalledTimes(2);
+        expect(cb).toHaveBeenCalledWith('rdf', DF.namedNode('http://www.w3.org/1999/02/22-rdf-syntax-ns#'));
+        expect(cb).toHaveBeenCalledWith('dc', DF.namedNode('http://purl.org/dc/elements/1.1/'));
+      });
+
+      it('and emit prefix events for namespaces on inner tags', async() => {
+        const cb = jest.fn();
+        parser.on('prefix', cb);
+        await parse(parser, `<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="http://example.com">
+       <dct:title xmlns:dct="http://purl.org/dc/terms/">RDF1.1 XML Syntax</dct:title>
+  </rdf:Description>
+</rdf:RDF>`);
+        expect(cb).toHaveBeenCalledTimes(2);
+        expect(cb).toHaveBeenCalledWith('rdf', DF.namedNode('http://www.w3.org/1999/02/22-rdf-syntax-ns#'));
+        expect(cb).toHaveBeenCalledWith('dct', DF.namedNode('http://purl.org/dc/terms/'));
+      });
+
+      it('and emit a prefix event with the empty string for a default namespace', async() => {
+        const cb = jest.fn();
+        parser.on('prefix', cb);
+        await parse(parser, `<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="http://example.com" xmlns="http://purl.org/dc/terms/">
+       <title>RDF1.1 XML Syntax</title>
+  </rdf:Description>
+</rdf:RDF>`);
+        expect(cb).toHaveBeenCalledTimes(2);
+        expect(cb).toHaveBeenCalledWith('rdf', DF.namedNode('http://www.w3.org/1999/02/22-rdf-syntax-ns#'));
+        expect(cb).toHaveBeenCalledWith('', DF.namedNode('http://purl.org/dc/terms/'));
+      });
+
       it('cdata support', async() => {
         await expect(parse(parser, `<?xml version="1.0"?>
 <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:dct="http://purl.org/dc/terms/" >

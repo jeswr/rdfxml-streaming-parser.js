@@ -64,6 +64,22 @@ fs.createReadStream('myfile.rdf')
 The error thrown for unsupported versions can be skipped
 by setting `parseUnsupportedVersions` to `true` when constructing the parser.
 
+### Listen for prefixes
+
+XML namespace declarations (`xmlns:*` attributes) are emitted as `prefix` events.
+The default namespace (`xmlns`) is emitted with the empty string as prefix.
+
+```javascript
+const myParser = new RdfXmlParser();
+
+fs.createReadStream('myfile.rdf')
+  .pipe(myParser)
+  .on('data', console.log)
+  .on('prefix', (prefix, iri) => console.log(`${prefix}: ${iri.value}`))
+  .on('error', console.error)
+  .on('end', () => console.log('All triples were parsed!'));
+```
+
 ### Manually write strings to the parser
 
 ```javascript
