@@ -101,6 +101,18 @@ myParser.import(myTextStream)
   .on('end', () => console.log('All triples were parsed!'));
 ```
 
+Optionally, options that only apply to the given stream can be passed as second argument.
+These will override the options that were passed to the constructor,
+which allows for example a single parser instance
+to be reused for documents with different base IRIs:
+
+```javascript
+myParser.import(myTextStream, { baseIRI: 'http://example.org/myfile.rdf' })
+  .on('data', console.log)
+  .on('error', console.error)
+  .on('end', () => console.log('All triples were parsed!'));
+```
+
 ## Configuration
 
 Optionally, the following parameters can be set in the `RdfXmlParser` constructor:
