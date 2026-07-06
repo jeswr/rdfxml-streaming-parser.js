@@ -2,7 +2,7 @@ import type * as RDF from '@rdfjs/types';
 import type { SaxesTagNS } from '@rubensworks/saxes';
 import { SaxesParser } from '@rubensworks/saxes';
 import { DataFactory } from 'rdf-data-factory';
-import { PassThrough, Transform } from 'readable-stream';
+import { Transform } from 'readable-stream';
 import { resolve } from 'relative-to-absolute-iri';
 import { IriValidationStrategy, validateIri } from 'validate-iri';
 import { ParseError } from './ParseError';
@@ -111,11 +111,16 @@ export class RdfXmlParser extends Transform implements RDF.Sink<EventEmitter, RD
    * @return {RDF.Stream} A quad stream.
    */
   public import(stream: EventEmitter): RDF.Stream {
-    const output = new PassThrough({ readableObjectMode: true });
+    const parsed = new RdfXmlParser(this.options);
     stream.on('error', error => parsed.emit('error', error));
-    stream.on('data', data => output.push(data));
-    stream.on('end', () => output.push(null));
-    const parsed = output.pipe(new RdfXmlParser(this.options));
+    if ('pipe' in stream) {
+      // Readable streams are piped, so that backpressure is maintained
+      (<NodeJS.ReadableStream> stream).pipe(<any> parsed);
+    } else {
+      // Plain event emitters offer no backpressure mechanism, so data is written as it is emitted
+      stream.on('data', data => parsed.write(data));
+      stream.on('end', () => parsed.end());
+    }
     return parsed;
   }
 
