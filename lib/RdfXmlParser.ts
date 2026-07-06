@@ -159,7 +159,29 @@ export class RdfXmlParser extends Transform implements RDF.Sink<EventEmitter, RD
    * @return {NamedNode} an IRI.
    */
   public valueToUri(value: string, activeTag: IActiveTag): RDF.NamedNode {
-    return this.uriToNamedNode(resolve(value, activeTag.baseIRI));
+    return this.uriToNamedNode(this.resolveIri(value, activeTag));
+  }
+
+  /**
+   * Resolve the given value against the baseIRI of the given tag.
+   *
+   * This will throw a parse error when resolution fails,
+   * with a hint about the baseIRI option when no baseIRI was set.
+   *
+   * @param {string} value The value to resolve.
+   * @param {IActiveTag} activeTag The active tag.
+   * @return {string} An absolute IRI string.
+   */
+  protected resolveIri(value: string, activeTag: IActiveTag): string {
+    try {
+      return resolve(value, activeTag.baseIRI);
+    } catch (error) {
+      let message = (<Error>error).message;
+      if (!activeTag.baseIRI) {
+        message += `. This typically happens when a document contains relative IRIs; these can only be resolved when the document IRI is known, which can be passed via the 'baseIRI' option to the RdfXmlParser constructor.`;
+      }
+      throw this.newParseError(message);
+    }
   }
 
   /**
@@ -386,7 +408,7 @@ while ${attribute.value} and ${activeSubjectValue} where found.`);
           continue;
         } else if (attribute.local === 'base') {
           // SAX Parser does not expand xml:base, based on DOCTYPE, so we have to do it manually
-          activeTag.baseIRI = resolve(attribute.value, activeTag.baseIRI);
+          activeTag.baseIRI = this.resolveIri(attribute.value, activeTag);
           continue;
         }
       } else if (attribute.uri === RdfXmlParser.ITS && attribute.local === 'dir') {
